@@ -45,7 +45,7 @@ def counts(y):
 def split_table(split):return pd.DataFrame([{'데이터':k,**counts(y)} for k,(_,y) in split.items()])
 def table(df): st.dataframe(df,hide_index=True,use_container_width=True)
 def path_candidates():
-    names=['FDS_Data.csv','Financial_Transaction_All.csv','AI hub.zip']; paths=[]
+    names=['FDS_Data.parquet','FDS_Data_part01.parquet','FDS_Data.csv','Financial_Transaction_All.csv','AI hub.zip']; paths=[]
     for base in [BASE,Path.cwd()]:
         for name in names:
             p=(base/name).resolve()
@@ -149,8 +149,8 @@ elif page==MENUS[1]:
     choice=st.radio('분석 목적',['카드거래 이상탐지','전자금융거래 이상탐지'],horizontal=True); kind=KIND[choice]
     st.info(DESC[kind]+' 기본 종속변수는 이상거래여부(정상=0, 이상=1)입니다.')
     paths=path_candidates()
-    if not paths:st.warning('앱 폴더에 FDS_Data.csv, Financial_Transaction_All.csv 또는 AI hub.zip을 넣고 앱을 다시 실행하세요.');st.stop()
-    path=st.selectbox('데이터 파일',paths,format_func=lambda x:x.name)
+    if not paths:st.warning('앱 폴더에 FDS_Data.parquet 또는 분할 Parquet 7개(또는 CSV/ZIP)를 넣고 앱을 다시 실행하세요.');st.stop()
+    path=st.selectbox('데이터 파일',paths,format_func=lambda x:'FDS_Data.parquet (분할 파일 7개)' if x.name=='FDS_Data_part01.parquet' else x.name)
     size=st.selectbox('분석 데이터 규모',['10,000건','50,000건','100,000건','300,000건','500,000건','1,000,000건','직접 입력','전체 데이터'],index=2,help='기본값은 원래 클래스 비율을 유지한 10만 건 표본입니다. 전체 분석은 메모리와 연산 부담이 큽니다.')
     n=int(st.number_input('표본 수',1000,6400000,100000,1000)) if size=='직접 입력' else None if size=='전체 데이터' else int(size.replace(',','').replace('건',''))
     seed=st.number_input('표본 추출 난수 시드',0,2147483647,42,help='같은 값으로 실행하면 동일 표본을 선택합니다.')
@@ -392,3 +392,4 @@ elif page==MENUS[10]:
         if len(result)<=100000:
             buf=io.BytesIO();result.to_excel(buf,index=False,engine='openpyxl');st.download_button('개별 예측 Excel 다운로드',buf.getvalue(),f'FDS_Model{core.MODELS.index(name)+1}_{data_kind}.xlsx','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
         else:st.caption('100,000건 초과는 메모리 보호를 위해 CSV만 제공됩니다.')
+
