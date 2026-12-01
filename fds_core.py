@@ -37,7 +37,24 @@ def chunks(path, kind, size=100_000):
     """Read only selected schema from FDS csv, original merged csv or original zip."""
     path = Path(path); cols = [TARGET] + SCHEMAS[kind]
     kwargs = dict(dtype=str, encoding='utf-8-sig', keep_default_na=False, na_values=MISSING, chunksize=size)
-    if path.suffix.lower() == '.zip':
+    if path.suffix.lower() == '.parquet':
+        import pyarrow.parquet as pq
+        if path.name == 'FDS_Data_part01.parquet':
+            files = [path.with_name(f'FDS_Data_part{i:02d}.parquet') for i in range(1, 8)]
+            if not all(f.is_file() for f in files):
+                raise ValueError('분할 Parquet 파일 7개를 모두 업로드하세요.')
+            if sum(pq.ParquetFile(f).metadata.num_rows for f in files) != 6386977:
+                raise ValueError('분할 파일의 전체 행 수가 일치하지 않습니다.')
+        else:
+            files = [path]
+        for f in files:
+            pf = pq.ParquetFile(f)
+            for batch in pf.iter_batches(batch_size=size, columns=[META]+cols):
+                c = batch.to_pandas()
+                c = c.loc[c[META].eq(kind), cols].copy()
+                if len(c):
+                    yield c.replace(MISSING, np.nan)
+    elif path.suffix.lower() == '.zip':
         token = '카드거래' if kind == 'Card' else '전자금융공동망'
         with zipfile.ZipFile(path) as z:
             names = [n for n in z.namelist() if n.lower().endswith('.csv') and token in n and not n.startswith('__MACOSX/')]
@@ -352,3 +369,4 @@ def metrics(y,prob,threshold=.5):
     y=np.asarray(y); prob=np.asarray(prob); pred=(prob>=threshold).astype(int)
     tn,fp,fn,tp=confusion_matrix(y,pred,labels=[0,1]).ravel(); pr,re,_=precision_recall_curve(y,prob)
     return {'Cut-off':float(threshold),'TP':int(tp),'TN':int(tn),'FP':int(fp),'FN':int(fn),'Accuracy':accuracy_score(y,pred),'Precision':precision_score(y,pred,zero_division=0),'Recall':recall_score(y,pred,zero_division=0),'F1-score':f1_score(y,pred,zero_division=0),'ROC-AUC':roc_auc_score(y,prob),'PR-AUC':auc(re,pr),'AP':average_precision_score(y,prob),'Specificity':tn/(tn+fp) if tn+fp else 0.,'FPR':fp/(fp+tn) if fp+tn else 0.,'FNR':fn/(fn+tp) if fn+tp else 0.}
+
