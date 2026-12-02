@@ -1,12 +1,13 @@
 """Data and modelling functions for FDS. No Streamlit dependency."""
 from pathlib import Path
-import json, math, zipfile, warnings
+import json, math, zipfile, warnings, os, copy
 import numpy as np
 import pandas as pd
 from scipy import stats
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler, MinMaxScaler, OrdinalEncoder, OneHotEncoder
 from sklearn.compose import ColumnTransformer
+from scipy import sparse
 from sklearn.cluster import KMeans
 from sklearn.linear_model import LogisticRegression
 from sklearn.tree import DecisionTreeClassifier
@@ -39,7 +40,12 @@ def chunks(path, kind, size=100_000):
     kwargs = dict(dtype=str, encoding='utf-8-sig', keep_default_na=False, na_values=MISSING, chunksize=size)
     if path.suffix.lower() == '.parquet':
         import pyarrow.parquet as pq
-        if path.name == 'FDS_Data_part01.parquet':
+        if path.name.startswith(f'FDS_{kind}_') or path.name == f'FDS_{kind}.parquet':
+            files=sorted(path.parent.glob(f'FDS_{kind}_part*.parquet')) if '_part' in path.name else [path]
+            expected={'Card':1952871,'Bank':4434106}[kind]
+            if sum(pq.ParquetFile(f).metadata.num_rows for f in files)!=expected:
+                raise ValueError('거래 유형별 분할 파일 누락 또는 행 수 불일치')
+        elif path.name == 'FDS_Data_part01.parquet':
             files = [path.with_name(f'FDS_Data_part{i:02d}.parquet') for i in range(1, 8)]
             if not all(f.is_file() for f in files):
                 raise ValueError('분할 Parquet 파일 7개를 모두 업로드하세요.')
@@ -49,9 +55,10 @@ def chunks(path, kind, size=100_000):
             files = [path]
         for f in files:
             pf = pq.ParquetFile(f)
-            for batch in pf.iter_batches(batch_size=size, columns=[META]+cols):
+            has_meta=META in pf.schema_arrow.names
+            for batch in pf.iter_batches(batch_size=size, columns=([META] if has_meta else [])+cols):
                 c = batch.to_pandas()
-                c = c.loc[c[META].eq(kind), cols].copy()
+                c = c.loc[c[META].eq(kind), cols].copy() if has_meta else c[cols]
                 if len(c):
                     yield c.replace(MISSING, np.nan)
     elif path.suffix.lower() == '.zip':
@@ -96,7 +103,11 @@ def load_data(path, kind, n=100_000, seed=42, progress=None):
                 reservoirs[k]=part.nsmallest(quota[k],'_priority')
         if progress: progress(min(seen/total,1.0))
     d=pd.concat(full) if n==total else pd.concat(list(reservoirs.values())).drop(columns='_priority')
-    return d.sort_index(), counts
+    d=d.sort_index()
+    for c in d.columns:
+        if c!=TARGET and c not in NUMERIC[kind] and d[c].nunique()<=4096:
+            d[c]=d[c].astype('category')
+    return d, counts
 
 def binary_targets(d):
     out={TARGET:[0,1]}
@@ -121,6 +132,13 @@ def split_data(d, cfg, target=TARGET, positive=1):
         b=max(b,a+1)
         while b<N and dates.loc[order[b]]==dates.loc[order[b-1]]: b+=1
         ids=[order[:a],order[a:b],order[b:]]
+    elif cfg['method']=='동일 특성 그룹 분할':
+        from sklearn.model_selection import GroupShuffleSplit
+        # All identical raw input profiles stay in one partition; class/row ratios approximate.
+        groups=pd.util.hash_pandas_object(X,index=False).to_numpy()
+        a,rest=next(GroupShuffleSplit(n_splits=1,train_size=tr/100,random_state=seed).split(X,y,groups))
+        bb,cc=next(GroupShuffleSplit(n_splits=1,train_size=va/(va+te),random_state=seed).split(X.iloc[rest],y.iloc[rest],groups[rest]))
+        idx=d.index.to_numpy();ids=[idx[a],idx[rest[bb]],idx[rest[cc]]]
     else:
         strat=y if cfg['method']=='층화 무작위 분할' else None
         a,rest=train_test_split(d.index.to_numpy(),train_size=tr/100,random_state=seed,stratify=strat)
@@ -163,8 +181,25 @@ class Preprocessor:
         a,b=self._clean(z)
         self.scaler=StandardScaler() if self.cfg['scale']=='표준화' else MinMaxScaler() if self.cfg['scale']=='최소-최대 정규화' else None
         if self.num and self.scaler is not None: self.scaler.fit(a)
-        self.ordinal=OrdinalEncoder(handle_unknown='use_encoded_value',unknown_value=-1,dtype=np.float64) if self.cat else None
-        if self.cat: self.ordinal.fit(b)
+        self.ordinal=OrdinalEncoder(handle_unknown='use_encoded_value',unknown_value=-1,dtype=np.float32) if self.cat else None
+        if self.cat:
+            if self.cfg.get('encoding')=='순서형 인코딩':
+                orders={}
+                for line in self.cfg.get('order_text','').splitlines():
+                    if not line.strip():continue
+                    if ':' not in line:raise ValueError('순서 지정 형식: 변수명:값1,값2')
+                    col,values=line.split(':',1); col=col.strip()
+                    if col not in self.cat:raise ValueError(f'순서형 변수 없음: {col}')
+                    order=[v.strip() for v in values.split(',') if v.strip()]
+                    if len(set(order))!=len(order):raise ValueError('범주 순서에 중복 값이 있습니다.')
+                    orders[col]=order
+                categories=[]
+                for c in self.cat:
+                    vals=sorted(b[c].unique().tolist()); order=orders.get(c,[])
+                    if not set(order).issubset(vals):raise ValueError(f'{c}: 학습 데이터에 없는 순서 범주가 있습니다.')
+                    categories.append(order+[v for v in vals if v not in order])
+                self.ordinal.set_params(categories=categories)
+            self.ordinal.fit(b)
         self.features=self.num+self.cat
         if not self.features: raise ValueError('사용 가능한 독립변수가 없습니다.')
         return self
@@ -173,14 +208,14 @@ class Preprocessor:
         for c in self.num:
             s=numeric_value(z[c]).fillna(self.fill[c]);
             if c in self.bounds: s=s.clip(*self.bounds[c])
-            a[c]=s.astype(float)
+            a[c]=s.astype(np.float32)
         for c in self.cat: b[c]=z[c].astype('string').fillna(self.fill[c]).astype(str)
         return a,b
     def transform(self,X):
         a,b=self._clean(self.base(X)); blocks=[]
         if self.num: blocks.append(self.scaler.transform(a) if self.scaler is not None else a.to_numpy())
         if self.cat: blocks.append(self.ordinal.transform(b))
-        return pd.DataFrame(np.concatenate(blocks,axis=1),columns=self.features,index=X.index)
+        return pd.DataFrame(np.concatenate(blocks,axis=1).astype(np.float32,copy=False),columns=self.features,index=X.index)
     def describe(self):
         return pd.DataFrame([{'변수':c,'유형':'수치형' if c in self.num else '범주형','대체값':str(self.fill[c]),'하한':self.bounds.get(c,(None,None))[0],'상한':self.bounds.get(c,(None,None))[1]} for c in self.features])
 
@@ -269,12 +304,13 @@ def make_encoder(X,cat):
 def sampling_target(y,mult):
     ct=y.value_counts(); minority=int(ct.idxmin()); majority=1-minority
     if ct[minority]==ct[majority]: return minority,majority,int(ct[minority]),int(ct[majority])
-    return minority,majority,min(int(ct[majority]),math.floor(int(ct[minority])*mult)),int(ct[majority])
+    return minority,majority,int(ct[majority]) if math.isinf(mult) else min(int(ct[majority]),math.floor(int(ct[minority])*mult)),int(ct[majority])
 
 def resample(X,y,method,mult=2,k=5,ratio=4,seed=42):
     minority,majority,target,maj=sampling_target(y,mult); count=int(y.eq(minority).sum())
     X=X.reset_index(drop=True); y=y.reset_index(drop=True)
-    if method=='미적용' or (method!='무작위 언더샘플링' and target<=count): return X,y,'샘플링 미적용 (목표 수량 도달)'
+    if method=='미적용': return X,y,'샘플링 미적용'
+    if method!='무작위 언더샘플링' and target<=count: return X,y,'이미 1:1 (변경 없음)'
     if method=='무작위 언더샘플링':
         goal=min(maj,max(count,math.floor(count*ratio)))
         if goal==maj:return X,y,'기존 비율이 목표 범위 이내입니다.'
@@ -282,7 +318,7 @@ def resample(X,y,method,mult=2,k=5,ratio=4,seed=42):
     elif method=='무작위 오버샘플링':
         obj=RandomOverSampler(sampling_strategy={minority:target},random_state=seed); label=method
     else: raise ValueError('SMOTE는 범주형 변수 정보와 함께 실행하세요.')
-    a,b=obj.fit_resample(X,y); return a,b,label
+    a,b=obj.fit_resample(X,y); a.attrs['original_positions']=obj.sample_indices_.tolist(); return a,b,label
 
 def smote(X,y,cat,mult=2,k=5,seed=42):
     minority,_,target,_=sampling_target(y,mult); count=int(y.eq(minority).sum())
@@ -358,15 +394,148 @@ def gpt_sample(X,y,cat,mult,api_key,model='gpt-4o-mini',limit=200,clusters=None,
 def model_factory(name,p,seed):
     if name==MODELS[0]:return LogisticRegression(random_state=seed,solver='liblinear' if p['penalty']=='l1' else 'lbfgs',C=p['C'],penalty=p['penalty'],max_iter=p['max_iter'],class_weight=p.get('class_weight'))
     if name==MODELS[1]:return DecisionTreeClassifier(random_state=seed,**p)
-    if name==MODELS[2]:return RandomForestClassifier(random_state=seed,n_jobs=2,**p)
+    if name==MODELS[2]:return RandomForestClassifier(random_state=seed,n_jobs=1,**p)
     if name==MODELS[3]:
         from xgboost import XGBClassifier
         return XGBClassifier(random_state=seed,n_jobs=2,tree_method='hist',eval_metric='logloss',**p)
-    if name==MODELS[4]:return MLPClassifier(random_state=seed,**p)
+    if name==MODELS[4]:return MLPClassifier(random_state=seed,**{k:v for k,v in p.items() if k!='incremental'})
     raise ValueError('알 수 없는 모델')
 
 def metrics(y,prob,threshold=.5):
     y=np.asarray(y); prob=np.asarray(prob); pred=(prob>=threshold).astype(int)
     tn,fp,fn,tp=confusion_matrix(y,pred,labels=[0,1]).ravel(); pr,re,_=precision_recall_curve(y,prob)
     return {'Cut-off':float(threshold),'TP':int(tp),'TN':int(tn),'FP':int(fp),'FN':int(fn),'Accuracy':accuracy_score(y,pred),'Precision':precision_score(y,pred,zero_division=0),'Recall':recall_score(y,pred,zero_division=0),'F1-score':f1_score(y,pred,zero_division=0),'ROC-AUC':roc_auc_score(y,prob),'PR-AUC':auc(re,pr),'AP':average_precision_score(y,prob),'Specificity':tn/(tn+fp) if tn+fp else 0.,'FPR':fp/(fp+tn) if fp+tn else 0.,'FNR':fn/(fn+tp) if fn+tp else 0.}
+
+
+class AnalysisEncoder:
+    """Final model encoding, fitted on original Train, not resampled rows.
+    Target encoding uses deterministic cross-fitted values for original training rows;
+    generated rows use the full original training mapping (never holdout labels).
+    """
+    def __init__(self,method,cat,seed=42):
+        self.method=method; self.cat=list(cat); self.seed=seed
+    def fit(self,X,y):
+        self.cols=list(X); self.cat=[c for c in self.cols if c in self.cat]; self.maps={}; self.prior=float(y.mean())
+        self.groups=[]
+        if self.method=='원-핫 인코딩':
+            self.enc=make_encoder(X,self.cat)
+            self.groups=[c for c in X if c not in self.cat]+[c for c,levels in zip(self.cat,self.enc.named_transformers_['cat'].categories_) for _ in levels] if self.cat else list(X)
+        else:
+            self.groups=list(X)
+            for c in self.cat:
+                if self.method=='빈도 인코딩': self.maps[c]=X[c].value_counts(normalize=True).to_dict()
+                elif self.method=='타깃 인코딩': self.maps[c]=self._mapping(X[c],y,self.prior)
+        return self
+    @staticmethod
+    def _mapping(x,y,prior):
+        g=pd.DataFrame({'x':np.asarray(x),'y':np.asarray(y)}).groupby('x')['y'].agg(['sum','count'])
+        return ((g['sum']+20*prior)/(g['count']+20)).to_dict()
+    def transform(self,X):
+        X=X[self.cols]
+        if self.method=='원-핫 인코딩':return self.enc.transform(X).astype(np.float32,copy=False)
+        a=X.to_numpy(dtype=np.float32,copy=True)
+        for c,m in self.maps.items():a[:,self.cols.index(c)]=X[c].map(m).fillna(self.prior if self.method=='타깃 인코딩' else 0).to_numpy(np.float32)
+        return a
+    def fit_transform_train(self,X,y):
+        self.fit(X,y); a=self.transform(X)
+        if self.method!='타깃 인코딩' or not self.cat:return a
+        from sklearn.model_selection import StratifiedKFold
+        folds=min(5,int(y.value_counts().min()))
+        if folds<2:raise ValueError('타깃 인코딩에 클래스별 2건 이상 필요')
+        for tr,va in StratifiedKFold(folds,shuffle=True,random_state=self.seed).split(X,y):
+            yy=y.iloc[tr]; prior=float(yy.mean())
+            for c in self.cat:
+                m=self._mapping(X[c].iloc[tr],yy,prior)
+                a[va,self.cols.index(c)]=X[c].iloc[va].map(m).fillna(prior).to_numpy(np.float32)
+        return a
+
+def available_memory():
+    import psutil
+    avail=int(psutil.virtual_memory().available)
+    for limit,used in [('/sys/fs/cgroup/memory.max','/sys/fs/cgroup/memory.current'),('/sys/fs/cgroup/memory/memory.limit_in_bytes','/sys/fs/cgroup/memory/memory.usage_in_bytes')]:
+        try:
+            v=Path(limit).read_text().strip()
+            if v!='max':avail=min(avail,max(0,int(v)-int(Path(used).read_text().strip())))
+        except (OSError,ValueError):pass
+    return avail
+
+def memory_guard(extra,task):
+    avail=available_memory(); budget=int(avail*.65)
+    cap=os.getenv('FDS_EXTRA_MEMORY_MB')
+    if cap:budget=min(budget,int(float(cap)*1024**2))
+    if extra>budget:raise MemoryError(f'{task}: 추가 메모리 추정 {extra/1024**2:,.0f} MB, 안전 예산 {budget/1024**2:,.0f} MB. 표본·변수·모델 복잡도를 줄이세요.')
+
+def matrix_bytes(x):
+    if sparse.issparse(x):
+        x=x.tocsr();return x.data.nbytes+x.indices.nbytes+x.indptr.nbytes
+    return x.nbytes
+
+def fit_model(name,p,X,y,seed,validation=None,progress=None):
+    m=model_factory(name,p,seed)
+    extra=matrix_bytes(X)*2+len(y)*24
+    if name==MODELS[2]:
+        depth=p['max_depth']; nodes=min(2**(depth+1)-1,2*len(y)//p['min_samples_leaf']+1)
+        extra+=p['n_estimators']*nodes*96+len(y)*16
+    if name==MODELS[3]:extra+=matrix_bytes(X)*2
+    if name==MODELS[4]:extra+=matrix_bytes(X)+sum(a*b for a,b in zip((X.shape[1],)+tuple(p['hidden_layer_sizes']),tuple(p['hidden_layer_sizes'])+(1,)))*32
+    memory_guard(extra,'모델 학습')
+    if name!=MODELS[4] or not p.get('incremental'):
+        m.fit(X,y);return m
+    # Minibatch epochs; validation log loss only for early stopping. No Test use.
+    from sklearn.metrics import log_loss
+    m.set_params(early_stopping=False,max_iter=1)
+    rng=np.random.default_rng(seed); yy=np.asarray(y); best=None; loss=np.inf; stale=0
+    for epoch in range(p['max_iter']):
+        order=rng.permutation(len(yy))
+        for start in range(0,len(yy),p['batch_size']):
+            ids=order[start:start+p['batch_size']];m.set_params(batch_size=min(p['batch_size'],len(ids)));m.partial_fit(X[ids],yy[ids],classes=np.array([0,1]))
+        if progress:progress((epoch+1)/p['max_iter'])
+        if p['early_stopping'] and validation is not None:
+            xv,yv=validation; value=log_loss(yv,np.concatenate([m.predict_proba(xv[i:i+50000]) for i in range(0,len(yv),50000)]),labels=[0,1])
+            if value<loss-1e-5:loss=value;best=(copy.deepcopy(m.coefs_),copy.deepcopy(m.intercepts_));stale=0
+            else:stale+=1
+            if stale>=p.get('n_iter_no_change',10):break
+    if best is not None:m.coefs_,m.intercepts_=best
+    return m
+
+def positive_prob(m,x):return m.predict_proba(x)[:,list(m.classes_).index(1)].astype(np.float32)
+
+def duplicate_report(data,split=None,target=TARGET):
+    cols=[c for c in data if c!=target and c!=TARGET]
+    h=pd.util.hash_pandas_object(data[cols],index=False)
+    rows=[{'검사':'전체 입력 특성 중복 (첫 행 제외)','건수':int(h.duplicated().sum()),'분모':len(h)}]
+    if split:
+        for a,b in [('Train','Validation'),('Train','Test'),('Validation','Test')]:
+            ha=h.loc[split[a][1].index];hb=h.loc[split[b][1].index]
+            rows.append({'검사':f'{a} → {b} 동일 특성 행','건수':int(hb.isin(ha).sum()),'분모':len(hb)})
+    return pd.DataFrame(rows)
+
+def diagnostic_scores(X,y,V,z,cat,seed=42):
+    rows=[]
+    if len(X)>20000:
+        ids,_=train_test_split(np.arange(len(X)),train_size=20000,stratify=y,random_state=seed); X=X.iloc[ids];y=y.iloc[ids]
+    if len(V)>10000:
+        ids,_=train_test_split(np.arange(len(V)),train_size=10000,stratify=z,random_state=seed); V=V.iloc[ids];z=z.iloc[ids]
+    if y.nunique()!=2 or z.nunique()!=2:raise ValueError('단일 변수 점검 표본에 두 클래스가 필요합니다.')
+    # shallow univariate trees; categories use one-hot, no artificial ordering.
+    for c in X:
+        enc=make_encoder(X[[c]],[c] if c in cat else [])
+        m=DecisionTreeClassifier(max_depth=3,min_samples_leaf=5,random_state=seed).fit(enc.transform(X[[c]]),y)
+        pr=positive_prob(m,enc.transform(V[[c]]))
+        rows.append({'변수':c,'Validation ROC-AUC':roc_auc_score(z,pr),'Validation AP':average_precision_score(z,pr),'학습 표본 수':len(y),'검증 표본 수':len(z)})
+    return pd.DataFrame(rows).sort_values('Validation ROC-AUC',ascending=False)
+
+def importance(m,encoder,V,y,seed=42):
+    # validation permutation AP, original variables; bounded stratified sample.
+    if len(V)>2000:
+        idx,_=train_test_split(np.arange(len(V)),train_size=2000,stratify=y,random_state=seed)
+        V=V.iloc[idx];y=y.iloc[idx]
+    if y.nunique()!=2:return pd.DataFrame()
+    base=average_precision_score(y,positive_prob(m,encoder.transform(V)))
+    rng=np.random.default_rng(seed);rows=[]
+    for c in V:
+        w=V.copy();w[c]=rng.permutation(w[c].to_numpy())
+        score=average_precision_score(y,positive_prob(m,encoder.transform(w)))
+        rows.append({'변수':c,'AP 감소량':base-score,'검증 표본 수':len(y)})
+    return pd.DataFrame(rows).sort_values('AP 감소량',ascending=False)
 
