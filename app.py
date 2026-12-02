@@ -77,14 +77,6 @@ def counts(y):
 
 def split_table(split):return pd.DataFrame([{'데이터':k,**counts(y)} for k,(_,y) in split.items()])
 def table(df): st.dataframe(df,hide_index=True,use_container_width=True)
-def path_candidates(kind):
-    names=[f'FDS_{kind}.parquet',f'FDS_{kind}_part01.parquet','FDS_Data.parquet','FDS_Data_part01.parquet','FDS_Data.csv','Financial_Transaction_All.csv','AI hub.zip']; paths=[]
-    for base in [BASE,Path.cwd()]:
-        for name in names:
-            p=(base/name).resolve()
-            if p.exists() and p not in paths:paths.append(p)
-    return paths
-
 def prepare_split(cfg,target=core.TARGET,positive=1):
     split=core.split_data(S.data,cfg,target,positive)
     prep=core.Preprocessor(S.prep_cfg,S.kind).fit(split['Train'][0]); transformed={k:(prep.transform(x),y) for k,(x,y) in split.items()}
@@ -203,9 +195,28 @@ if page==MENUS[0]:
 elif page==MENUS[1]:
     choice=st.radio('분석 목적',['카드거래 이상탐지','전자금융거래 이상탐지'],horizontal=True); kind=KIND[choice]
     st.info(DESC[kind]+' 기본 종속변수는 이상거래여부(정상=0, 이상=1)입니다.')
-    paths=path_candidates(kind)
-    if not paths:st.warning('앱 폴더에 거래 유형별 Parquet 또는 기존 FDS_Data.parquet / 분할 파일 7개(또는 CSV/ZIP)를 넣고 다시 실행하세요.');st.stop()
-    path=st.selectbox('데이터 파일',paths,format_func=lambda x:'FDS_Data.parquet (분할 파일 7개)' if x.name=='FDS_Data_part01.parquet' else x.name)
+    try:
+        path=core.resolve_data_source(BASE,kind)
+        expected=core.EXPECTED_COUNTS[kind]
+        total=sum(expected.values())
+        source_label=choice+' 전체 데이터'
+        if path.suffix.lower()=='.parquet':
+            files, manifest=core.parquet_manifest(path,kind)
+            source_label+=f' (파일 {len(files)}개 자동 통합)'
+            st.success(source_label+' · 파일 및 전체 행 수 검증 완료')
+            with st.expander('자동으로 불러오는 데이터 파일 확인'):
+                table(pd.DataFrame(manifest))
+                st.caption('분할 파일은 저장·업로드용입니다. 분석 표본은 모든 파일을 대상으로 추출합니다. 통합 원본을 사용하는 경우 표의 행 수는 두 거래 유형의 합계입니다.')
+        else:
+            st.info(source_label+' · 원본 파일 자동 선택')
+        c1,c2,c3,c4=st.columns(4)
+        c1.metric('원본 전체 거래 (기준)',f'{total:,}')
+        c2.metric('정상거래 (기준)',f'{expected[0]:,}')
+        c3.metric('이상거래 (기준)',f'{expected[1]:,}')
+        c4.metric('이상거래 비율 (기준)',f'{100*expected[1]/total:.3f}%')
+        st.caption('클래스별 실제 건수는 데이터 불러오기 실행 시 검증합니다.')
+    except Exception as e:
+        st.error(str(e));st.stop()
     size=st.selectbox('분석 데이터 규모',['10,000건','50,000건','100,000건','300,000건','500,000건','1,000,000건','직접 입력','전체 데이터'],index=2,help='기본값은 원래 클래스 비율을 유지한 10만 건 표본입니다. 전체 분석은 메모리와 연산 부담이 큽니다.')
     n=int(st.number_input('표본 수',1000,6400000,100000,1000)) if size=='직접 입력' else None if size=='전체 데이터' else int(size.replace(',','').replace('건',''))
     seed=st.number_input('표본 추출 난수 시드',0,2147483647,42,help='같은 값으로 실행하면 동일 표본을 선택합니다.')
@@ -215,9 +226,11 @@ elif page==MENUS[1]:
         try:
             with st.spinner('데이터 집계 및 표본 추출 중...'):
                 core.memory_guard((n or (1952871 if kind=='Card' else 4434106))*(450 if kind=='Card' else 220),'데이터 로딩'); bar=st.progress(0.); d,ct=core.load_data(path,kind,n,int(seed),bar.progress); bar.empty()
-            clear_after('data'); S.data=d; S.kind=kind; S.source=str(path.name); S.source_counts=ct; S.load_seed=int(seed); S.target=core.TARGET; S.positive=1
+            clear_after('data'); S.data=d; S.kind=kind; S.source=source_label; S.source_counts=ct; S.load_seed=int(seed); S.target=core.TARGET; S.positive=1
             st.success('데이터 준비 완료')
         except Exception as e:err(e)
+    if 'data' in S and S.kind != kind:
+        st.warning('아직 이전 분석 목적의 데이터가 적용되어 있습니다. 분석 데이터 불러오기를 눌러 전환하세요.')
     if 'data' in S:
         st.caption(f'현재 적용된 목적: {S.kind} / 파일: {S.source}'); st.write(DESC[S.kind]); table(pd.DataFrame([{'구분':'원본 전체','전체':sum(S.source_counts.values()),'클래스 0':S.source_counts[0],'클래스 1':S.source_counts[1],'클래스 1 비율(%)':100*S.source_counts[1]/sum(S.source_counts.values())},{'구분':'현재 표본',**counts(S.data[core.TARGET])}]))
 
