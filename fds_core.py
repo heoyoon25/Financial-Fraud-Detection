@@ -34,25 +34,60 @@ DATE_MAIN = {'Card':'승인일자', 'Bank':'거래일자'}
 MODELS = ['Model 1. 로지스틱 회귀 (Logit)','Model 2. 의사결정나무 (DT)','Model 3. 랜덤 포레스트 (RF)','Model 4. XGBoost','Model 5. 다층 퍼셉트론 (MLP)']
 MISSING = ['', '_', 'NaN', 'nan', 'NULL', 'null', 'None', 'NA', 'N/A']
 
+EXPECTED_COUNTS = {'Card': {0:1880863, 1:72008}, 'Bank': {0:4416931, 1:17175}}
+EXPECTED_PARTS = {'Card':2, 'Bank':5, 'Data':7}
+
+
+def resolve_data_source(base, kind):
+    """Choose one complete dataset, never mix split and legacy files."""
+    base = Path(base)
+    for group in (kind, 'Data'):
+        parts = sorted(base.glob(f'FDS_{group}_part*.parquet'))
+        if parts:
+            expected = [base / f'FDS_{group}_part{i:02d}.parquet' for i in range(1, EXPECTED_PARTS[group]+1)]
+            missing = [p.name for p in expected if not p.is_file()]
+            extra = [p.name for p in parts if p not in expected]
+            if missing or extra:
+                raise ValueError(f'{group} 분할 파일 구성 오류: 누락 {missing}, 추가 {extra}. GitHub 파일명을 확인하세요.')
+            return expected[0]
+        single = base / f'FDS_{group}.parquet'
+        if single.is_file(): return single
+    for name in ('FDS_Data.csv', 'Financial_Transaction_All.csv', 'AI hub.zip'):
+        if (base/name).is_file(): return base/name
+    raise FileNotFoundError('해당 거래 데이터가 없습니다. app.py와 같은 위치에 Parquet 파일을 업로드하세요.')
+
+
+def parquet_manifest(path, kind):
+    import pyarrow.parquet as pq
+    path = Path(path)
+    group = kind if path.name.startswith(f'FDS_{kind}_') or path.name == f'FDS_{kind}.parquet' else 'Data'
+    if '_part' in path.name:
+        files = [path.parent / f'FDS_{group}_part{i:02d}.parquet' for i in range(1, EXPECTED_PARTS[group]+1)]
+        actual = set(path.parent.glob(f'FDS_{group}_part*.parquet'))
+        if actual != set(files):
+            raise ValueError(f'분할 파일 누락: {sorted(p.name for p in set(files)-actual)} / 추가: {sorted(p.name for p in actual-set(files))}')
+    else:
+        files = [path]
+    rows = []
+    required = set([TARGET]+SCHEMAS[kind]+([META] if group=='Data' else []))
+    for f in files:
+        pf = pq.ParquetFile(f)
+        missing = required - set(pf.schema_arrow.names)
+        if missing: raise ValueError(f'{f.name}: 필수 변수 누락 {sorted(missing)}')
+        rows.append({'파일명':f.name,'행 수':pf.metadata.num_rows,'변수 수':pf.metadata.num_columns})
+    expected = 6386977 if group=='Data' else sum(EXPECTED_COUNTS[kind].values())
+    if sum(r['행 수'] for r in rows)!=expected:
+        raise ValueError(f'전체 행 수 불일치: 실제 {sum(r["행 수"] for r in rows):,} / 예상 {expected:,}')
+    return files, rows
+
+
 def chunks(path, kind, size=100_000):
     """Read only selected schema from FDS csv, original merged csv or original zip."""
     path = Path(path); cols = [TARGET] + SCHEMAS[kind]
     kwargs = dict(dtype=str, encoding='utf-8-sig', keep_default_na=False, na_values=MISSING, chunksize=size)
     if path.suffix.lower() == '.parquet':
         import pyarrow.parquet as pq
-        if path.name.startswith(f'FDS_{kind}_') or path.name == f'FDS_{kind}.parquet':
-            files=sorted(path.parent.glob(f'FDS_{kind}_part*.parquet')) if '_part' in path.name else [path]
-            expected={'Card':1952871,'Bank':4434106}[kind]
-            if sum(pq.ParquetFile(f).metadata.num_rows for f in files)!=expected:
-                raise ValueError('거래 유형별 분할 파일 누락 또는 행 수 불일치')
-        elif path.name == 'FDS_Data_part01.parquet':
-            files = [path.with_name(f'FDS_Data_part{i:02d}.parquet') for i in range(1, 8)]
-            if not all(f.is_file() for f in files):
-                raise ValueError('분할 Parquet 파일 7개를 모두 업로드하세요.')
-            if sum(pq.ParquetFile(f).metadata.num_rows for f in files) != 6386977:
-                raise ValueError('분할 파일의 전체 행 수가 일치하지 않습니다.')
-        else:
-            files = [path]
+        files, _ = parquet_manifest(path, kind)
         for f in files:
             pf = pq.ParquetFile(f)
             has_meta=META in pf.schema_arrow.names
@@ -85,6 +120,8 @@ def load_data(path, kind, n=100_000, seed=42, progress=None):
     for c in chunks(path,kind):
         c = clean_labels(c)
         for k,v in c[TARGET].value_counts().items(): counts[int(k)] += int(v)
+    if counts != EXPECTED_COUNTS[kind]:
+        raise ValueError(f'원본 클래스 수 불일치: 실제 {counts}, 예상 {EXPECTED_COUNTS[kind]}')
     total = sum(counts.values())
     if min(counts.values()) == 0: raise ValueError('두 클래스가 모두 필요합니다.')
     n = total if n is None else min(int(n),total)
